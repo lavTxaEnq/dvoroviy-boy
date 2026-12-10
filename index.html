@@ -32,7 +32,18 @@ const rnd = (a, b) => a + Math.random() * (b - a);
 const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
 const lerp = (a, b, t) => a + (b - a) * t;
 const pick = a => a[Math.random() * a.length | 0];
-const ease = t => 1 - Math.pow(1 - t, 3);
+const ease = t => { const u = 1 - t; return 1 - u * u * u; };
+// В сетевой игре оба устройства должны считать бой одинаково до последнего бита. Math.sin и Math.pow
+// в разных браузерах (Chrome на Android, Safari на iPhone) иногда расходятся в последнем знаке,
+// поэтому там, где это влияет на бой, считаем только сложением и умножением — так везде одинаково.
+function dsin(x) {
+  const PI = 3.141592653589793, TAU = 6.283185307179586;
+  x %= TAU; if (x > PI) x -= TAU; else if (x < -PI) x += TAU;
+  if (x > PI / 2) x = PI - x; else if (x < -PI / 2) x = -PI - x;
+  const q = x * x;
+  return x * (1 - q / 6 * (1 - q / 20 * (1 - q / 42 * (1 - q / 72 * (1 - q / 110)))));
+}
+const COMBO_K = [1]; for (let i = 1; i < 64; i++) COMBO_K[i] = COMBO_K[i - 1] * 0.88; // 0.88 в степени «сколько ударов подряд»
 // на телефоне в вертикальном положении поворачиваем игру боком: играть можно, даже если поворот экрана заблокирован
 let ROT = false;
 function fit() {
@@ -134,7 +145,7 @@ function enableTouch() { if (TOUCH.on) return; TOUCH.on = true; document.body.cl
 function disableTouch() { TOUCH.on = false; TOUCH.joy = null; TOUCH.held = {}; TOUCH.map.clear(); document.body.classList.remove('touch'); fit(); }
 function tpos(t) { return toGame(t.clientX, t.clientY); }
 function btnAt(x, y) { let best = null, bd = 1e9; for (const b of TBTN) { const d = Math.hypot(x - b.x, y - b.y); if (d < b.r + 18 && d < bd) { bd = d; best = b; } } return best; }
-const fightControls = () => G.scene === 'fight' && !G.paused;
+const fightControls = () => G.scene === 'fight' && !G.paused && !NET.ask;
 cv.addEventListener('touchstart', e => {
   e.preventDefault(); enableTouch(); initAudio();
   for (const t of e.changedTouches) {
@@ -165,6 +176,7 @@ function touchEnd(e) {
     if (m.role === 'joy') TOUCH.joy = null;
   }
   if (!audioUnlocked || (AC && AC.state !== 'running')) initAudio(); // на iPhone звук разрешается по отпусканию пальца
+  if (e.changedTouches.length) netGesture(tpos(e.changedTouches[0])); // «поделиться ссылкой» браузер разрешает только из касания
   goFullscreen();
 }
 // iPhone игнорирует запрет масштабирования в meta viewport — запрещаем щипок и двойное касание вручную
@@ -186,7 +198,7 @@ function touchDir() {
   if (j) { const dx = j.x - j.cx, dy = j.y - j.cy; if (dx > 30) o.r = true; else if (dx < -30) o.l = true; if (dy < -55) o.u = true; else if (dy > 45) o.d = true; }
   return o;
 }
-document.addEventListener('visibilitychange', () => { if (document.hidden && typeof G !== 'undefined' && G.scene === 'fight' && G.sub === 'fight') G.paused = true; });
+document.addEventListener('visibilitychange', () => { if (document.hidden && typeof G !== 'undefined' && G.scene === 'fight' && G.sub === 'fight' && !NET.live) G.paused = true; });
 if (window.matchMedia && matchMedia('(pointer: coarse)').matches) enableTouch();
 
 const NOIN = { l: false, r: false, u: false, d: false, z: false, x: false, c: false, b: false, sp: false, su: false };
@@ -258,12 +270,13 @@ const SFX = {
   cough() { for (let i = 0; i < 3; i++) noise(0.09, 700, 0.4, 'bandpass', i * 0.14); },
   tick() { tone(1500, 1400, 0.03, 'square', 0.04); },
 };
-function sfx(n) { try { SFX[n] && SFX[n](); } catch (e) { } }
+let SIMQ = false; // «тихий» пересчёт кадров в сетевой игре — без звуков и голоса
+function sfx(n) { if (SIMQ) return; try { SFX[n] && SFX[n](); } catch (e) { } }
 let ruVoice = null; const hasTTS = 'speechSynthesis' in window;
 function loadVoices() { const v = speechSynthesis.getVoices(); ruVoice = v.find(x => /^ru/i.test(x.lang)) || null; }
 if (hasTTS) { loadVoices(); speechSynthesis.onvoiceschanged = loadVoices; }
 function say(t) {
-  if (!hasTTS || muted || !ruVoice) return;
+  if (!hasTTS || muted || !ruVoice || SIMQ) return;
   try { speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(t); u.voice = ruVoice; u.lang = ruVoice.lang; u.rate = 1.0; u.pitch = 0.5; speechSynthesis.speak(u); } catch (e) { }
 }
 
@@ -1218,7 +1231,7 @@ function hurtbox(f) {
   return { l: f.x - 42 * w, r: f.x + 42 * w, t: GROUND + f.y - (low ? 240 : 385) * h, b: GROUND + f.y };
 }
 const vulnerable = f => !(f.state === 'knock' || f.state === 'down' || f.state === 'getup' || f.state === 'flop' || f.hidden);
-function circRect(x, y, r, b) { const cx = clamp(x, b.l, b.r), cy = clamp(y, b.t, b.b); return (x - cx) ** 2 + (y - cy) ** 2 < r * r; }
+function circRect(x, y, r, b) { const dx = x - clamp(x, b.l, b.r), dy = y - clamp(y, b.t, b.b); return dx * dx + dy * dy < r * r; }
 function atkPhase(f) { const a = f.atk; if (!a) return null; const d = a.d; return a.t < d.s ? 'w' : a.t < d.s + d.a ? 'a' : 'r'; }
 function threatened(me, opp) {
   const dist = Math.abs(opp.x - me.x);
@@ -1253,7 +1266,7 @@ function applyHit(a, d, h, px, py, kind) {
     impact(px, py, false, true); sfx('block'); G.hitstop = h.heavy ? 6 : 3; popup('БЛОК', px, py - 20, '#9ad8ff', 24, 28);
     return true;
   }
-  const dmg = h.dmg * a.ch.power / d.ch.def * Math.pow(0.88, d.combo);
+  const dmg = h.dmg * a.ch.power / d.ch.def * COMBO_K[Math.min(d.combo, 63)];
   d.hp -= dmg; d.combo++; d.flashT = 12; d.atk = null; d.prop = null; d.seq = ''; d.buf = null;
   d.hitLow = h.y1 !== undefined && h.y1 > -300;
   a.energy = Math.min(100, a.energy + 7); d.energy = Math.min(100, d.energy + 5);
@@ -1298,7 +1311,7 @@ class Proj {
       if (this.type === 'cup' && this.y > GROUND) { for (let i = 0; i < 8; i++) part({ x: this.x, y: GROUND, vx: rnd(-3, 3), vy: rnd(-5, -1), g: 0.3, life: 20, size: 2.5, col: '#5a3820' }); sfx('splash'); }
       this.dead = true; return;
     }
-    if (this.type === 'bug') { this.y += Math.sin(this.age * 0.35) * 2.2; if (this.age % 5 === 0) part({ type: 'bit', x: this.x - this.vx * 3, y: this.y + rnd(-14, 14), vx: -this.vx * 0.15, vy: -0.4, life: 26, size: 15, col: '#7dffa0', ch: pick(['0', '1']), a: 0.9 }); }
+    if (this.type === 'bug') { this.y += dsin(this.age * 0.35) * 2.2; if (this.age % 5 === 0) part({ type: 'bit', x: this.x - this.vx * 3, y: this.y + rnd(-14, 14), vx: -this.vx * 0.15, vy: -0.4, life: 26, size: 15, col: '#7dffa0', ch: pick(['0', '1']), a: 0.9 }); }
     if (this.type === 'tear' && Math.random() < 0.4) part({ x: this.x, y: this.y, vx: -this.vx * 0.1, vy: rnd(0, 1), g: 0.1, life: 15, size: 1.6, col: 'rgba(180,220,255,0.9)' });
     if (this.type === 'cup' && this.age % 4 === 0) part({ x: this.x, y: this.y - 20, vy: -1, life: 25, size: 4, grow: 0.3, col: '235,235,235', type: 'puff', a: 0.4 });
     if (this.type === 'burger' && this.age % 3 === 0) part({ x: this.x + rnd(-10, 10), y: this.y + rnd(-8, 8), vx: -this.vx * 0.1, vy: rnd(-1, 0.5), g: 0.25, life: 22, size: rnd(1.5, 2.8), col: pick(['#e2a35a', '#fff1cf', '#6cc24a']) });
@@ -1313,7 +1326,8 @@ class Proj {
     }
     for (const e of ents) {
       if (e === this || !e.proj || e.owner === this.owner || e.dead || this.dead || e.type === 'flash' || this.type === 'flash') continue;
-      if (Math.hypot(e.x - this.x, e.y - this.y) < e.r + this.r) { e.dead = this.dead = true; impact((e.x + this.x) / 2, (e.y + this.y) / 2, false, true); sfx('block'); }
+      const dx = e.x - this.x, dy = e.y - this.y, rs = e.r + this.r;
+      if (dx * dx + dy * dy < rs * rs) { e.dead = this.dead = true; impact((e.x + this.x) / 2, (e.y + this.y) / 2, false, true); sfx('block'); }
     }
   }
   draw() {
@@ -1432,7 +1446,7 @@ class BellyFlop {
       if (a === 12) { sfx('whoosh'); dust(o.x, GROUND, 10); popup('ЭЭЭХ!', o.x, GROUND - 470, '#ffd9a0', 34, 40); }
       if (a < 30) this.tx = lerp(this.tx, clamp(this.t.x - o.facing * 40, 80, W - 80), 0.12);
       const p = (a - 12) / 36;
-      o.x = lerp(this.x0, this.tx, p); o.y = -Math.sin(p * Math.PI) * 400;
+      o.x = lerp(this.x0, this.tx, p); o.y = -dsin(p * Math.PI) * 400;
       o.fpose = p < 0.42 ? 'jump' : 'power'; o.tilt = p < 0.4 ? 0 : lerp(0, 1.5, clamp((p - 0.4) / 0.55, 0, 1));
     } else if (a === 48) {
       o.y = 0; o.tilt = 1.5; this.land = o.x + o.facing * 110;
@@ -1797,11 +1811,18 @@ function startFatal() {
 function nextRound() {
   G.round++; P1.reset(); P2.reset(); ents = []; G.time = 60; G.sub = 'intro'; G.subT = 0; G.timeScale = 1; G.winner = G.loser = null; G.callout = null;
 }
-function startMatch() {
+function startMatch(net) {
   const s = G.sel;
-  P1 = new Fighter(CHARS[s.p1], 0, PlayerCtrl);
-  P2 = new Fighter(CHARS[s.p2], 1, new AI(DIFFS[s.diff]));
-  G.diff = DIFFS[s.diff]; G.arena = Math.random() * ARENAS.length | 0;
+  if (net) { // сетевой матч: слева хозяин комнаты, справа гость; арену выбрал хозяин
+    s.p1 = net.p1; s.p2 = net.p2;
+    P1 = new Fighter(CHARS[net.p1], 0, new NetCtrl(NET.side === 0));
+    P2 = new Fighter(CHARS[net.p2], 1, new NetCtrl(NET.side === 1));
+    G.arena = net.arena;
+  } else {
+    P1 = new Fighter(CHARS[s.p1], 0, PlayerCtrl);
+    P2 = new Fighter(CHARS[s.p2], 1, new AI(DIFFS[s.diff]));
+    G.diff = DIFFS[s.diff]; G.arena = Math.random() * ARENAS.length | 0;
+  }
   Object.assign(G, { round: 1, time: 60, sub: 'intro', subT: 0, final: false, fatal: false, ft: 0, winner: null, loser: null, timeScale: 1, slowAcc: 0, hitstop: 0, superFreeze: 0, banner: null, paused: false, flash: 0, scene: 'vs', vt: 0, callout: null });
   ents = []; particles = []; popups = []; camReset(); G.speed = null;
 }
@@ -1827,8 +1848,8 @@ function stepSub() {
       }
       break;
     case 'finish': {
-      const human = !!w.ctrl.human;
-      if (human && (tap('super') || tap('special') || mouse.wDown || mouse.wUp || TOUCH.tap.su || TOUCH.tap.sp)) startFatal();
+      const human = !!w.ctrl.human, inp = human ? w.ctrl.get(w, l) : null;
+      if (human && (inp.su || inp.sp)) startFatal();
       else if (!human && G.subT === 70 && Math.random() < G.diff.fatal) startFatal();
       else if (G.subT >= 210) {
         l.set('knock'); l.vy = -7; l.vx = Math.sign(l.x - w.x) * 5;
@@ -1842,7 +1863,7 @@ function stepSub() {
       break;
     }
     case 'outro':
-      if (G.subT >= 140) { if (G.final) { G.scene = 'result'; G.rt = 0; if (w === P1) say(`${P1.ch.ru} победил!`); } else nextRound(); }
+      if (G.subT >= 140) { if (G.final) { G.scene = 'result'; G.rt = 0; if (isMine(w)) say(`${w.ch.ru} победил!`); } else nextRound(); }
       break;
   }
 }
@@ -1854,7 +1875,7 @@ function stepFight() {
     else if (mouse.click) G.paused = false;
     return;
   }
-  if (tap('back') || TOUCH.tap.pause) { G.paused = true; return; }
+  if (!NET.live && (tap('back') || TOUCH.tap.pause)) { G.paused = true; return; } // по сети паузы нет — Esc открывает своё меню (см. netTick)
   if (G.banner && ++G.banner.t > G.banner.dur) G.banner = null;
   if (G.callout && ++G.callout.t > 60) G.callout = null;
   if (G.flash > 0) G.flash = Math.max(0, G.flash - 0.04);
@@ -1892,7 +1913,9 @@ function stepTitle() {
   stepEmbers();
   for (const f of TV) { f.t++; f.animPose(); }
   if (!READY) return;
-  if (tap('ok') || mouse.click) { sfx('confirm'); G.scene = 'select'; G.sel.phase = 0; }
+  if (!NET.auto) { NET.auto = true; if (netAutoJoin()) return; } // открыли ссылку-приглашение от друга
+  if (hitBtn(TBTN_NET) || pressed.KeyN) { sfx('confirm'); netLobby(); }
+  else if (tap('ok') || mouse.click) { sfx('confirm'); G.scene = 'select'; G.sel.phase = 0; }
 }
 function stepSelect() {
   stepEmbers();
@@ -1918,7 +1941,7 @@ function stepSelect() {
   const a = PV[s.phase === 0 ? s.cur : s.p1]; a.t++; a.animPose();
   if (s.phase === 1) { const b = PV2[s.cur]; b.t++; b.animPose(); }
 }
-function stepVS() { G.vt++; if (G.vt >= 190 || (G.vt > 20 && (tap('ok') || mouse.click))) { G.scene = 'fight'; } }
+function stepVS() { G.vt++; if (G.vt >= 190 || (!NET.live && G.vt > 20 && (tap('ok') || mouse.click))) { G.scene = 'fight'; } }
 function stepResult() {
   G.rt++; updParticles(); P1.t++; P2.t++;
   if (G.rt <= 30) return;
@@ -1930,12 +1953,15 @@ function step() {
   G.t++;
   if (!READY) return;
   if (pressed.KeyM) { muted = !muted; if (muted && hasTTS) speechSynthesis.cancel(); }
+  netPoll();
+  if (NET.live) { netTick(); return; } // сетевой матч идёт в такт с соперником
   switch (G.scene) {
     case 'title': stepTitle(); break;
-    case 'select': stepSelect(); break;
+    case 'net': stepNet(); break;
+    case 'select': if (NET.on) stepSelectNet(); else stepSelect(); break;
     case 'vs': stepVS(); break;
     case 'fight': stepFight(); break;
-    case 'result': stepResult(); break;
+    case 'result': if (NET.on) stepResultNet(); else stepResult(); break;
   }
 }
 
@@ -2273,7 +2299,7 @@ function drawHUD() {
     // имя
     const ny = y + bh + 24;
     txt(f.ch.name, left ? x0 + 4 : x0 + bw - 4, ny, 28, '#ffffff', left ? 'left' : 'right', 6);
-    if (f.ctrl.human) txt('ТЫ', left ? x0 + 4 + ctx.measureText(f.ch.name).width + 16 : x0 + bw - ctx.measureText(f.ch.name).width - 20, ny + 2, 18, '#7fd4ff', left ? 'left' : 'right', 4);
+    if (isMine(f)) txt('ТЫ', left ? x0 + 4 + ctx.measureText(f.ch.name).width + 16 : x0 + bw - ctx.measureText(f.ch.name).width - 20, ny + 2, 18, '#7fd4ff', left ? 'left' : 'right', 4);
     // выигранные раунды — камни
     for (let i = 0; i < 2; i++) {
       const cx = left ? x0 + bw - 72 - i * 32 : x0 + 72 + i * 32, on = f.wins > i;
@@ -2315,6 +2341,7 @@ function drawHUD() {
   txt(String(Math.max(0, G.time)), 0, 2, 52, low ? '#ff5a4d' : '#ffffff', 'center', 0);
   ctx.restore(); ctx.shadowBlur = 0;
   txt(`РАУНД ${G.round}`, W / 2, 96, 18, '#d6d9e2', 'center', 4);
+  if (NET.on) txt(`по сети · пинг ${NET.rtt | 0} мс`, W / 2, 118, 14, NET.rtt > 150 ? '#ff9a8a' : 'rgba(214,217,226,0.8)', 'center', 3, SANS);
 }
 function drawBanner() {
   const b = G.banner; if (!b) return;
@@ -2361,13 +2388,13 @@ function renderFight(hud = true) {
     ctx.restore();
   }
   drawBanner();
-  if (G.sub === 'finish' && G.winner && G.winner.ctrl.human && (G.t >> 4) % 2) txt(TOUCH.on ? 'ЖМИ «СУПЕР» — ДОБИВАНИЕ!' : 'ЖМИ  I  ИЛИ КРУТИ КОЛЕСО — ДОБИВАНИЕ!', W / 2, 420, 42, '#ffef5a', 'center', 8);
+  if (G.sub === 'finish' && isMine(G.winner) && (G.t >> 4) % 2) txt(TOUCH.on ? 'ЖМИ «СУПЕР» — ДОБИВАНИЕ!' : 'ЖМИ  I  ИЛИ КРУТИ КОЛЕСО — ДОБИВАНИЕ!', W / 2, 420, 42, '#ffef5a', 'center', 8);
   if (hud) renderTouch();
   if (G.fatal && G.winner) {
     const F = FAT[G.winner.ch.fa.type];
     if (hud && G.ft >= F.capAt) { ctx.fillStyle = 'rgba(0,0,0,0.65)'; ctx.fillRect(0, 610, W, 70); txt(F.cap, W / 2, 646, 40, '#ffd23f', 'center', 6); }
   } else if (hud && G.scene === 'fight' && !TOUCH.on) {
-    txt(G.mouseOnly ? HINT_MOUSE : HINT_KB, W / 2, 707, 14, 'rgba(255,255,255,0.8)', 'center', 4, SANS);
+    txt(NET.on ? HINT_KB.replace('Esc пауза', 'Esc — выйти из матча') : G.mouseOnly ? HINT_MOUSE : HINT_KB, W / 2, 707, 14, 'rgba(255,255,255,0.8)', 'center', 4, SANS);
   }
   if (G.paused) {
     ctx.fillStyle = 'rgba(0,0,0,0.78)'; ctx.fillRect(0, 0, W, H);
@@ -2379,11 +2406,12 @@ function renderFight(hud = true) {
     txt('В МЕНЮ БОЙЦОВ', W / 2, 637, 30, '#ffffff', 'center', 5);
     txt(TOUCH.on ? 'Коснись экрана — продолжить' : 'Esc / Enter / клик — продолжить   ·   Q — в меню', W / 2, 695, 24, '#dddddd', 'center', 5, SANS);
   }
+  if (hud && NET.on) renderNetFight();
 }
 // экранные кнопки и джойстик
 function renderTouch() {
-  if (!TOUCH.on || G.scene !== 'fight' || G.paused) return;
-  const fin = G.sub === 'finish' && G.winner && G.winner.ctrl.human;
+  if (!TOUCH.on || G.scene !== 'fight' || G.paused || NET.ask) return;
+  const fin = G.sub === 'finish' && isMine(G.winner), me = localF();
   ctx.save();
   ctx.globalAlpha = 0.6; ctx.fillStyle = '#15151a'; ctx.beginPath(); ctx.arc(PAUSE_BTN.x, PAUSE_BTN.y, PAUSE_BTN.r, 0, 7); ctx.fill();
   ctx.fillStyle = '#ffffff'; ctx.fillRect(PAUSE_BTN.x - 10, PAUSE_BTN.y - 11, 7, 22); ctx.fillRect(PAUSE_BTN.x + 3, PAUSE_BTN.y - 11, 7, 22);
@@ -2401,7 +2429,7 @@ function renderTouch() {
   for (const b of TBTN) {
     const on = TOUCH.held[b.k], glow = fin && (b.k === 'su' || b.k === 'sp') && (G.t >> 3) % 2;
     const col = b.k === 'su' ? '255,77,240' : b.k === 'sp' ? '255,210,63' : b.k === 'b' ? '120,200,255' : '255,255,255';
-    const ready = b.k === 'su' ? P1.energy >= 100 : b.k === 'sp' ? P1.energy >= SPCOST : true;
+    const ready = b.k === 'su' ? me.energy >= 100 : b.k === 'sp' ? me.energy >= SPCOST : true;
     ctx.globalAlpha = on || glow ? 0.95 : ready ? 0.55 : 0.28;
     ctx.fillStyle = `rgba(${col},${on || glow ? 0.55 : 0.2})`; ctx.strokeStyle = `rgb(${col})`; ctx.lineWidth = 3;
     ctx.beginPath(); ctx.arc(b.x, b.y, b.r * (on ? 0.93 : 1), 0, 7); ctx.fill(); ctx.stroke();
@@ -2469,8 +2497,9 @@ function renderTitle() {
   txt(`${NCH} друзей  ·  1 двор  ·  только один победитель`, W / 2, 205, 28, '#ffffff', 'center', 6);
   const TL = { rim: '255,214,160', ra: 0.9, rw: 3, pos: [W / 2, -300] };
   for (let i = 0; i < NCH; i++) { const f = TV[i]; groundShadow(f, f.gy0, 0.6); drawFighter(f, 0.6, null, TL, true, LITE ? 6 : 3); txt(CHARS[i].name, f.x, f.gy0 + 26, 26, '#ffffff', 'center', 6); }
-  if ((G.t >> 5) % 2 === 0) txt(TOUCH.on ? 'КОСНИСЬ ЭКРАНА' : 'НАЖМИ  ENTER  ИЛИ  КЛИКНИ', W / 2, 650, 46, '#ffd23f', 'center', 8);
-  txt(TOUCH.on ? 'Джойстик — слева · удары Z X C — справа · комбо Z→X→C = УДАР МОЛОТКОМ' : 'Бить: Z X C (или ЛКМ · колёсико · ПКМ) · комбо Z→X→C = УДАР МОЛОТКОМ · M — звук', W / 2, 700, 19, '#cfd6e6', 'center', 4, SANS);
+  uiBtn(TBTN_SOLO, 'ПРОТИВ КОМПЬЮТЕРА', '255,210,63', '', 32);
+  uiBtn(TBTN_NET, 'С ДРУГОМ ПО СЕТИ', '127,212,255', '', 32);
+  txt(TOUCH.on ? 'Джойстик — слева · удары Z X C — справа · комбо Z→X→C = УДАР МОЛОТКОМ' : 'Enter — против компьютера · N — с другом по сети · бить: Z X C (или ЛКМ · колёсико · ПКМ) · M — звук', W / 2, 702, 19, '#cfd6e6', 'center', 4, SANS);
 }
 function renderSelect() {
   const s = G.sel;
@@ -2484,15 +2513,18 @@ function renderSelect() {
     for (const [x, c] of [[190, '77,163,255'], [1090, '255,90,77']]) { const rg = ctx.createRadialGradient(x, 330, 20, x, 330, 330); rg.addColorStop(0, `rgba(${c},0.22)`); rg.addColorStop(1, `rgba(${c},0)`); ctx.fillStyle = rg; ctx.fillRect(x - 330, 0, 660, 520); }
     drawEmbers(sprites().blue);
   }
-  txt(s.phase === 0 ? 'ВЫБЕРИ СВОЕГО БОЙЦА' : 'ВЫБЕРИ ПРОТИВНИКА', W / 2, 46, 52, s.phase === 0 ? '#7fd4ff' : '#ff7a6b', 'center', 8);
+  const net = NET.on, picked = net && NET.myPick >= 0;
+  txt(picked ? 'ЖДЁМ СОПЕРНИКА' + '.'.repeat((G.t >> 4) % 4) : s.phase === 0 ? 'ВЫБЕРИ СВОЕГО БОЙЦА' : 'ВЫБЕРИ ПРОТИВНИКА', W / 2, 46, 52, s.phase === 0 ? '#7fd4ff' : '#ff7a6b', 'center', 8);
   // превью
   ctx.fillStyle = 'rgba(77,163,255,0.15)'; ctx.beginPath(); ctx.ellipse(190, 470, 120, 22, 0, 0, 7); ctx.fill();
-  const pa = PV[s.phase === 0 ? s.cur : s.p1]; groundShadow(pa, 470, 0.85); drawFighter(pa, 0.85, null, { rim: '140,195,255', ra: 1, rw: 4, pos: [-200, 150] });
+  const pa = PV[picked ? NET.myPick : s.phase === 0 ? s.cur : s.p1]; groundShadow(pa, 470, 0.85); drawFighter(pa, 0.85, null, { rim: '140,195,255', ra: 1, rw: 4, pos: [-200, 150] });
   txt('ТЫ', 190, 110, 30, '#7fd4ff', 'center', 5);
   ctx.fillStyle = 'rgba(255,90,77,0.15)'; ctx.beginPath(); ctx.ellipse(1090, 470, 120, 22, 0, 0, 7); ctx.fill();
-  if (s.phase === 1) { const pb = PV2[s.cur]; groundShadow(pb, 470, 0.85); drawFighter(pb, 0.85, null, { rim: '255,150,130', ra: 1, rw: 4, pos: [W + 200, 150] }); }
+  const opp = net ? NET.oppPick : s.phase === 1 ? s.cur : -1;
+  if (opp >= 0) { const pb = PV2[opp]; groundShadow(pb, 470, 0.85); drawFighter(pb, 0.85, null, { rim: '255,150,130', ra: 1, rw: 4, pos: [W + 200, 150] }); }
   else txt('?', 1090, 300, 200, 'rgba(255,255,255,0.15)', 'center', 0);
-  txt('КОМПЬЮТЕР', 1090, 110, 30, '#ff7a6b', 'center', 5);
+  txt(net ? 'СОПЕРНИК' : 'КОМПЬЮТЕР', 1090, 110, 30, '#ff7a6b', 'center', 5);
+  if (net) txt(opp >= 0 ? 'выбрал ✓' : 'выбирает' + '.'.repeat((G.t >> 4) % 4), 1090, 140, 22, opp >= 0 ? '#8dff7a' : '#cfd6e6', 'center', 4, SANS);
   // инфо
   const c = CHARS[s.cur];
   ctx.fillStyle = 'rgba(0,0,0,0.4)'; rr(370, 92, 540, 382, 16); ctx.fill();
@@ -2516,7 +2548,7 @@ function renderSelect() {
   // карточки
   for (let i = 0; i < NCH; i++) {
     const x = cardX(i), hov = i === s.cur, ch = CHARS[i], y = CARD.y - (hov ? 8 : 0);
-    const chosen = s.phase === 1 && i === s.p1, hc = s.phase === 0 ? '77,163,255' : '255,90,77';
+    const chosen = net ? i === NET.myPick : s.phase === 1 && i === s.p1, hc = s.phase === 0 ? '77,163,255' : '255,90,77';
     if (hov && !LOWFX) { ctx.shadowColor = `rgba(${hc},0.9)`; ctx.shadowBlur = 26; }
     ctx.fillStyle = '#0c0d12'; rr(x - 4, y - 4, CARD.w + 8, CARD.h + 8, 12); ctx.fill(); ctx.shadowBlur = 0;
     const cg = ctx.createLinearGradient(0, y, 0, y + CARD.h); cg.addColorStop(0, hov ? `rgb(${hc})` : '#3b4466'); cg.addColorStop(0.6, '#1d2238'); cg.addColorStop(1, '#0e1120');
@@ -2532,10 +2564,13 @@ function renderSelect() {
       rr(x - 2, y - 2, CARD.w + 4, CARD.h + 4, 12); ctx.stroke();
     }
   }
-  txt(`СЛОЖНОСТЬ: ◀ ${DIFFS[s.diff].name} ▶`, 390, 699, 25, ['#8dff7a', '#ffd23f', '#ff5a4d'][s.diff], 'center', 5);
+  if (net) txt(`КОМНАТА ${NET.code} · ПИНГ ${NET.rtt | 0} МС`, 390, 699, 25, '#8dff7a', 'center', 5);
+  else txt(`СЛОЖНОСТЬ: ◀ ${DIFFS[s.diff].name} ▶`, 390, 699, 25, ['#8dff7a', '#ffd23f', '#ff5a4d'][s.diff], 'center', 5);
   txt(TOUCH.on ? 'УПРАВЛЕНИЕ: СЕНСОРНОЕ' : `УПРАВЛЕНИЕ: ${G.mouseOnly ? 'ТОЛЬКО МЫШЬ' : 'КЛАВИАТУРА + МЫШЬ'} (T)`, 890, 699, 25, G.mouseOnly && !TOUCH.on ? '#ff9df5' : '#7fd4ff', 'center', 5);
-  txt(TOUCH.on ? 'Коснись бойца — посмотреть · коснись ещё раз — выбрать · сложность — коснись надписи внизу' : 'A/D — выбор · W/S — сложность · T — управление · Enter / клик — выбрать · Esc / ПКМ — назад', W / 2, 80, 16, '#9aa3bb', 'center', 0, SANS);
-  ctx.fillStyle = 'rgba(255,255,255,0.1)'; rr(20, 24, 146, 46, 10); ctx.fill(); txt('◀ НАЗАД', 93, 48, 24, '#ffffff', 'center', 4);
+  const hint = net ? (picked ? (TOUCH.on ? 'Передумал? Коснись «ОТМЕНА»' : 'Передумал? Esc — выбрать другого') : TOUCH.on ? 'Коснись бойца — посмотреть · коснись ещё раз — выбрать' : 'A/D — выбор · T — управление · Enter / клик — выбрать · Esc — выйти из комнаты')
+    : TOUCH.on ? 'Коснись бойца — посмотреть · коснись ещё раз — выбрать · сложность — коснись надписи внизу' : 'A/D — выбор · W/S — сложность · T — управление · Enter / клик — выбрать · Esc / ПКМ — назад';
+  txt(hint, W / 2, 80, 16, '#9aa3bb', 'center', 0, SANS);
+  ctx.fillStyle = 'rgba(255,255,255,0.1)'; rr(20, 24, 146, 46, 10); ctx.fill(); txt(net ? (picked ? '◀ ОТМЕНА' : '◀ ВЫЙТИ') : '◀ НАЗАД', 93, 48, 24, '#ffffff', 'center', 4);
 }
 function renderVS() {
   const s = G.sel, t = G.vt, k = ease(clamp(t / 25, 0, 1));
@@ -2558,12 +2593,13 @@ function renderVS() {
   }
   const vs = 1 + Math.sin(t * 0.25) * 0.06;
   ctx.save(); ctx.translate(640, 300); ctx.scale(vs * k, vs * k); txt('VS', 0, 0, 160, '#ffd23f', 'center', 16); ctx.restore();
-  txt(`АРЕНА: ${ARENAS[G.arena].name}   ·   СЛОЖНОСТЬ: ${G.diff.name}`, W / 2, 30, 22, '#ffffff', 'center', 5);
-  txt(TOUCH.on ? 'Коснись — начать' : 'Enter / клик — начать', W / 2, 700, 20, 'rgba(255,255,255,0.75)', 'center', 4);
+  txt(`АРЕНА: ${ARENAS[G.arena].name}   ·   ${NET.on ? 'С ДРУГОМ ПО СЕТИ' : 'СЛОЖНОСТЬ: ' + G.diff.name}`, W / 2, 30, 22, '#ffffff', 'center', 5);
+  if (NET.on) txt('ТЫ', NET.side ? x2 : x1, 100, 40, '#7fd4ff', 'center', 7);
+  else txt(TOUCH.on ? 'Коснись — начать' : 'Enter / клик — начать', W / 2, 700, 20, 'rgba(255,255,255,0.75)', 'center', 4);
 }
 function renderResult() {
   renderFight(false);
-  const k = ease(clamp(G.rt / 30, 0, 1)), w = G.winner, won = w === P1;
+  const k = ease(clamp(G.rt / 30, 0, 1)), w = G.winner, won = isMine(w);
   ctx.fillStyle = `rgba(0,0,0,${0.68 * k})`; ctx.fillRect(0, 0, W, H);
   ctx.save(); ctx.globalAlpha = k;
   txt(won ? 'ПОБЕДА!' : 'ПОРАЖЕНИЕ', W / 2, 90, 100, won ? '#ffd23f' : '#ff5a4d', 'center', 14);
@@ -2573,8 +2609,15 @@ function renderResult() {
   if (G.fatal) txt(`ДОБИВАНИЕ: ${w.ch.fa.name}`, 490, 300, 32, '#ff7a6b', 'left', 6);
   ctx.fillStyle = 'rgba(255,255,255,0.1)'; rr(485, 335, 650, 110, 14); ctx.fill();
   wrap('«' + w.ch.win + '»', 510, 355, 610, 36, 30, '#ffffff', SANS);
-  txt(TOUCH.on ? '▶ РЕВАНШ' : 'ENTER — РЕВАНШ', 490, 522, 38, '#8dff7a', 'left', 6);
-  txt(TOUCH.on ? '▶ ВЫБОР БОЙЦОВ' : 'ESC — ВЫБОР БОЙЦОВ', 490, 577, 38, '#7fd4ff', 'left', 6);
+  if (NET.on) {
+    if (NET.oppAgain && !NET.again) txt('СОПЕРНИК ХОЧЕТ РЕВАНШ!', 490, 478, 28, '#ffd23f', 'left', 5);
+    txt(NET.again ? 'РЕВАНШ — ЖДЁМ СОПЕРНИКА' + '.'.repeat((G.t >> 4) % 4) : TOUCH.on ? '▶ РЕВАНШ' : 'ENTER — РЕВАНШ', 490, 522, 38, '#8dff7a', 'left', 6);
+    txt(TOUCH.on ? '▶ ВЫБОР БОЙЦОВ' : 'ESC — ВЫБОР БОЙЦОВ', 490, 577, 38, '#7fd4ff', 'left', 6);
+    txt(TOUCH.on ? '▶ ВЫЙТИ ИЗ КОМНАТЫ' : 'Q — ВЫЙТИ ИЗ КОМНАТЫ', 490, 632, 38, '#ff9a8a', 'left', 6);
+  } else {
+    txt(TOUCH.on ? '▶ РЕВАНШ' : 'ENTER — РЕВАНШ', 490, 522, 38, '#8dff7a', 'left', 6);
+    txt(TOUCH.on ? '▶ ВЫБОР БОЙЦОВ' : 'ESC — ВЫБОР БОЙЦОВ', 490, 577, 38, '#7fd4ff', 'left', 6);
+  }
   ctx.restore();
 }
 // экран загрузки: появляется сразу, ещё до того как скачались фото
@@ -2597,12 +2640,434 @@ function render() {
   if (!READY) { renderLoading(); return; }
   switch (G.scene) {
     case 'title': renderTitle(); break;
+    case 'net': renderNet(); break;
     case 'select': renderSelect(); break;
     case 'vs': renderVS(); break;
     case 'fight': renderFight(); break;
     case 'result': renderResult(); break;
   }
   if (muted) txt('ЗВУК ВЫКЛ (M)', W - 12, H - 14, 16, '#ff9a8a', 'right', 4, SANS);
+}
+
+// ================== ИГРА ПО СЕТИ ==================
+// Каждый играет на своём устройстве. Устройства соединяются напрямую по WebRTC (библиотека PeerJS).
+// Бесплатный сервер PeerJS нужен только чтобы найти друг друга по коду комнаты; сам бой идёт напрямую,
+// а если сеть не пускает напрямую (бывает в мобильном интернете) — через ретранслятор PeerJS.
+// Оба устройства считают один и тот же бой кадр за кадром, а по сети передаются только нажатия кнопок.
+// Кадр N считается, когда известны нажатия обоих игроков для кадра N. Свои нажатия применяются
+// с задержкой в несколько кадров (NET.delay, зависит от пинга) — за это время чужие успевают дойти.
+// Дважды в секунду устройства сверяют контрольную сумму боя; если вдруг разошлись, хозяин комнаты
+// присылает гостю всё состояние боя, и гость продолжает с него.
+const NET_PROTO = 1, NET_ID = 'dvorovyi-boi-';
+const PEERJS_SRC = ['https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js', 'https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js'];
+const IN_KEYS = ['l', 'r', 'u', 'd', 'z', 'x', 'c', 'b', 'sp', 'su'], IN_HELD = 1 | 2 | 4 | 8 | 128; // зажимаемые: стрелки и блок
+const packIn = o => IN_KEYS.reduce((m, k, i) => o[k] ? m | 1 << i : m, 0);
+const IN_OBJ = Array.from({ length: 1 << IN_KEYS.length }, (_, m) => { const o = {}; IN_KEYS.forEach((k, i) => { o[k] = !!(m & 1 << i); }); return o; });
+const NET = {
+  on: false, live: false, ask: false, auto: false, role: '', side: 0, peer: null, conn: null, code: '',
+  ui: 'menu', err: '', entry: '', foc: 0, tries: 0, note: '', noteT: -999,
+  rtts: [], rtt: 0, lastRx: 0, myPick: -1, oppPick: -1, again: false, oppAgain: false,
+  mid: 0, delay: 4, frame: 0, inF: 0, pend: 0, stall: 0, ins: [new Map(), new Map()],
+  hash: new Map(), ohash: new Map(), epoch: 0, snap: null, lastSnap: -999, resyncs: 0
+};
+// игрок по сети: его нажатия на текущий кадр подставляет netSimFrame
+class NetCtrl { constructor(local) { this.human = true; this.local = local; this.cur = NOIN; } get() { return this.cur; } }
+const localF = () => NET.on && NET.side === 1 ? P2 : P1; // мой боец
+const isMine = f => !!(f && f.ctrl && f.ctrl.human && f.ctrl.local !== false);
+
+// ---------- кнопки меню ----------
+const TBTN_SOLO = [250, 622, 630, 676], TBTN_NET = [650, 622, 1030, 676];
+const NBTN = { create: [340, 230, 940, 334], join: [340, 362, 940, 466], share: [430, 430, 850, 492] };
+const ASKBTN = { yes: [360, 400, 620, 470], no: [660, 400, 920, 470] };
+const RESBTN = [[480, 500, 1000, 545], [480, 555, 1000, 600], [480, 610, 1000, 655]];
+const PAD = ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'del', '0', 'ok'];
+const padRect = i => { const x = 401 + (i % 3) * 164, y = 262 + (i / 3 | 0) * 92; return [x, y, x + 150, y + 78]; };
+const hitBtn = b => mouse.click && inRect(mouse.x, mouse.y, b[0], b[1], b[2], b[3]);
+function uiBtn(b, label, col, sub = '', size = 34, hot = false) {
+  const [l, t, r, bt] = b, on = hot || (!TOUCH.on && inRect(mouse.x, mouse.y, l, t, r, bt));
+  ctx.fillStyle = `rgba(${col},${on ? 0.32 : 0.14})`; rr(l, t, r - l, bt - t, 14); ctx.fill();
+  ctx.strokeStyle = `rgb(${col})`; ctx.lineWidth = on ? 4 : 2.5; ctx.stroke();
+  const cx = (l + r) / 2, cy = (t + bt) / 2;
+  if (sub) { txt(label, cx, cy - 14, size, '#ffffff', 'center', 6); txt(sub, cx, cy + 26, 19, '#dfe5f2', 'center', 0, SANS); }
+  else txt(label, cx, cy + 1, size, '#ffffff', 'center', 6);
+}
+
+// ---------- соединение ----------
+let peerLoad = null;
+function loadPeer() { // библиотеку качаем только когда она нужна: игра против компьютера работает и без интернета
+  if (window.Peer) return Promise.resolve();
+  if (!peerLoad) peerLoad = new Promise((res, rej) => {
+    let i = 0;
+    const next = () => {
+      if (i >= PEERJS_SRC.length) { peerLoad = null; rej(new Error('peerjs')); return; }
+      const s = document.createElement('script'); s.src = PEERJS_SRC[i++]; s.async = true;
+      s.onload = () => window.Peer ? res() : next();
+      s.onerror = () => { s.remove(); next(); };
+      document.head.appendChild(s);
+    };
+    next();
+  });
+  return peerLoad;
+}
+const NET_ERR = {
+  'browser-incompatible': 'Этот браузер не умеет играть по сети. Открой игру в Chrome или Safari.',
+  'peer-unavailable': 'Комната не найдена. Проверь код или попроси друга создать комнату заново.',
+  network: 'Нет связи с сервером. Проверь интернет.', 'socket-error': 'Нет связи с сервером. Проверь интернет.',
+  'socket-closed': 'Связь с сервером оборвалась. Попробуй ещё раз.', 'server-error': 'Сервер не отвечает. Попробуй ещё раз чуть позже.'
+};
+const netErr = e => NET_ERR[e && e.type] || `Ошибка сети${e && e.type ? ' (' + e.type + ')' : ''}. Попробуй ещё раз.`;
+const NO_LIB = 'Не удалось загрузить модуль сети. Проверь интернет.';
+const canShare = () => /^https?:$/.test(location.protocol);
+function netSend(m) { const c = NET.conn; if (c && c.open) try { c.send(m); } catch (e) { } }
+function netClose() {
+  const c = NET.conn, p = NET.peer;
+  Object.assign(NET, { conn: null, peer: null, on: false, live: false, ask: false, snap: null });
+  if (c) try { c.close(); } catch (e) { }
+  if (p) try { p.destroy(); } catch (e) { }
+}
+function netFail(msg, ui = 'menu') { netClose(); G.scene = 'net'; NET.ui = ui; NET.err = msg; if (hasTTS) speechSynthesis.cancel(); }
+function netLobby() { netClose(); G.scene = 'net'; NET.ui = 'menu'; NET.err = ''; }
+function netLeave() { // выйти самому: предупреждаем соперника и закрываем соединение чуть погодя, чтобы письмо дошло
+  netSend({ t: 'bye' });
+  const c = NET.conn, p = NET.peer; NET.conn = NET.peer = null;
+  setTimeout(() => { try { if (c) c.close(); } catch (e) { } try { if (p) p.destroy(); } catch (e) { } }, 400);
+  netClose(); G.scene = 'title'; if (hasTTS) speechSynthesis.cancel();
+}
+addEventListener('pagehide', () => netSend({ t: 'bye' }));
+
+function netHost() {
+  netClose(); Object.assign(NET, { role: 'host', side: 0, ui: 'host', err: '', code: '', tries: 0, note: '' });
+  loadPeer().then(netHostTry, () => netFail(NO_LIB));
+}
+function netHostTry() {
+  if (NET.role !== 'host' || NET.ui !== 'host' || NET.peer) return;
+  const code = String(1000 + Math.random() * 9000 | 0), p = new Peer(NET_ID + code, { debug: 0 });
+  NET.peer = p;
+  p.on('open', () => { if (NET.peer === p) NET.code = code; });
+  p.on('connection', c => {
+    if (NET.peer !== p) return;
+    if (NET.conn) { c.on('open', () => { try { c.send({ t: 'busy' }); } catch (e) { } setTimeout(() => c.close(), 500); }); return; }
+    netWire(c);
+  });
+  // пока ждём друга, связь с сервером должна быть; когда друг уже подключился — сервер больше не нужен
+  p.on('disconnected', () => { if (NET.peer === p && !NET.on) setTimeout(() => { if (NET.peer === p && !p.destroyed) try { p.reconnect(); } catch (e) { } }, 1000); });
+  p.on('error', e => {
+    if (NET.peer !== p) return;
+    if (e.type === 'unavailable-id' && ++NET.tries < 8) { NET.peer = null; p.destroy(); netHostTry(); } // такой код уже занят — берём другой
+    else if (!NET.on && !NET.conn) netFail(netErr(e));
+  });
+}
+function netJoin(code) {
+  netClose(); Object.assign(NET, { role: 'guest', side: 1, ui: 'conn', err: '', code });
+  loadPeer().then(() => {
+    if (NET.role !== 'guest' || NET.ui !== 'conn' || NET.peer) return;
+    const p = new Peer({ debug: 0 }); NET.peer = p;
+    p.on('open', () => { if (NET.peer === p && !NET.conn) netWire(p.connect(NET_ID + code, { reliable: true, serialization: 'json' })); });
+    p.on('error', e => { if (NET.peer === p && !NET.on) netFail(netErr(e), 'join'); });
+  }, () => netFail(NO_LIB, 'join'));
+}
+function netWire(c) {
+  NET.conn = c;
+  const fail = () => {
+    if (NET.conn !== c || NET.on) return;
+    if (NET.role === 'host') { NET.conn = null; try { c.close(); } catch (e) { } } // не вышло — ждём следующую попытку
+    else netFail('Не получилось соединиться. Попробуйте другую сеть: Wi-Fi или мобильный интернет.', 'join');
+  };
+  const tm = setTimeout(() => { if (!c.open) fail(); }, 20000);
+  c.on('open', () => {
+    if (NET.conn !== c) return;
+    clearTimeout(tm); NET.lastRx = performance.now(); NET.rtts = []; NET.rtt = 0;
+    netSend({ t: 'hello', v: NET_PROTO }); netSend({ t: 'p', s: performance.now() });
+  });
+  c.on('data', m => { if (NET.conn === c && m && typeof m === 'object') netMsg(m); });
+  c.on('close', () => { if (NET.conn !== c) return; if (NET.on) netFail('Соперник отключился.'); else fail(); });
+  c.on('error', () => { if (NET.conn !== c) return; if (NET.on) netFail('Связь с соперником оборвалась.'); else fail(); });
+}
+function netMsg(m) {
+  NET.lastRx = performance.now();
+  switch (m.t) {
+    case 'hello':
+      if (m.v !== NET_PROTO) { netFail('У друга другая версия игры. Обновите страницу на обоих устройствах.'); break; }
+      if (!NET.on) { NET.on = true; netToSelect(); sfx('confirm'); }
+      break;
+    case 'busy': netFail('В этой комнате уже играют двое.', 'join'); break;
+    case 'p': netSend({ t: 'q', s: m.s }); break; // пинг
+    case 'q': {
+      NET.rtts.push(performance.now() - m.s); if (NET.rtts.length > 9) NET.rtts.shift();
+      const a = NET.rtts.slice().sort((x, y) => x - y); NET.rtt = a[a.length >> 1]; break;
+    }
+    case 'pick': if (m.c >= 0 && m.c < NCH) { NET.oppPick = m.c; sfx('select'); } break;
+    case 'unpick': NET.oppPick = -1; break;
+    case 'start': if (NET.role === 'guest' && NET.on) netBegin(m); break;
+    case 'i': // нажатия соперника
+      if (NET.live && m.m === NET.mid && Array.isArray(m.b)) { const q = NET.ins[1 - NET.side]; for (let k = 0; k < m.b.length; k++) q.set(m.f + k, m.b[k] | 0); }
+      break;
+    case 'h': if (NET.role === 'host' && NET.live && m.m === NET.mid && m.e === NET.epoch) { NET.ohash.set(m.f, m.h); netCheck(m.f); } break;
+    case 'snap': if (NET.role === 'guest' && NET.live && m.m === NET.mid) { if (m.f <= NET.frame) netLoad(m); else NET.snap = m; } break;
+    case 'again': NET.oppAgain = true; break;
+    case 'menu': if (!NET.live) netToSelect(); break;
+    case 'bye': netFail('Соперник вышел из игры.'); break;
+  }
+}
+function netPoll() { // раз в полсекунды пингуем; если соперник долго молчит — связь потеряна
+  const c = NET.conn; if (!c || !c.open) return;
+  const now = performance.now();
+  if (G.t % 30 === 0) netSend({ t: 'p', s: now });
+  if (NET.on && now - NET.lastRx > 15000) netFail('Соперник не отвечает — связь потеряна.');
+}
+function netShare() {
+  const url = location.href.split('#')[0] + '#room=' + NET.code, note = s => { NET.note = s; NET.noteT = G.t; };
+  if (navigator.share && TOUCH.on) { navigator.share({ title: 'Дворовый бой', text: `Давай подерёмся во дворе! Код комнаты: ${NET.code}`, url }).catch(() => { }); return; }
+  try { navigator.clipboard.writeText(url).then(() => note('ССЫЛКА СКОПИРОВАНА'), () => note('НЕ ВЫШЛО — ПРОСТО СКАЖИ КОД')); }
+  catch (e) { note('НЕ ВЫШЛО — ПРОСТО СКАЖИ КОД'); }
+}
+// отправить ссылку браузер разрешает только прямо из нажатия, поэтому эту кнопку обрабатываем в самом событии
+function netGesture([x, y]) { if (G.scene === 'net' && NET.ui === 'host' && NET.code && canShare() && inRect(x, y, ...NBTN.share)) netShare(); }
+cv.addEventListener('click', e => netGesture(toGame(e.clientX, e.clientY)));
+function netAutoJoin() { // ссылка вида …#room=1234 сразу ведёт в комнату друга
+  const m = /room=(\d{4})/.exec(location.hash); if (!m) return false;
+  try { history.replaceState(null, '', location.href.split('#')[0]); } catch (e) { }
+  G.scene = 'net'; NET.entry = m[1]; netJoin(m[1]); return true;
+}
+
+// ---------- лобби: создать комнату / войти по коду ----------
+function stepNet() {
+  stepEmbers();
+  const back = pressed.Escape || mouse.rclick || (mouse.click && inRect(mouse.x, mouse.y, 14, 18, 172, 76)) || (NET.ui !== 'join' && pressed.Backspace);
+  switch (NET.ui) {
+    case 'menu':
+      if (back) { sfx('select'); G.scene = 'title'; break; }
+      if (tap('mUp') || tap('mDown') || tap('mLeft') || tap('mRight')) { NET.foc ^= 1; sfx('select'); }
+      if (hitBtn(NBTN.create) || pressed.Digit1 || pressed.Numpad1 || (tap('ok') && NET.foc === 0)) { sfx('confirm'); netHost(); }
+      else if (hitBtn(NBTN.join) || pressed.Digit2 || pressed.Numpad2 || (tap('ok') && NET.foc === 1)) { sfx('confirm'); Object.assign(NET, { ui: 'join', err: '', entry: '' }); }
+      break;
+    case 'host':
+      if (back) { sfx('select'); netClose(); NET.ui = 'menu'; }
+      break;
+    case 'join': {
+      if (back) { sfx('select'); NET.ui = 'menu'; NET.err = ''; break; }
+      let k = null;
+      for (let d = 0; d <= 9; d++) if (pressed['Digit' + d] || pressed['Numpad' + d]) k = String(d);
+      if (pressed.Backspace) k = 'del';
+      if (tap('ok')) k = 'ok';
+      if (mouse.click) for (let i = 0; i < PAD.length; i++) if (inRect(mouse.x, mouse.y, ...padRect(i))) k = PAD[i];
+      if (k === 'del') { NET.entry = NET.entry.slice(0, -1); NET.err = ''; sfx('select'); }
+      else if (k === 'ok') { if (NET.entry.length === 4) { sfx('confirm'); netJoin(NET.entry); } }
+      else if (k && NET.entry.length < 4) { NET.entry += k; NET.err = ''; sfx('select'); if (NET.entry.length === 4) netJoin(NET.entry); }
+      break;
+    }
+    case 'conn':
+      if (back) { sfx('select'); netClose(); NET.ui = 'join'; }
+      break;
+  }
+}
+function renderNet() {
+  const g = ctx.createLinearGradient(0, 0, 0, H); g.addColorStop(0, '#1a1f3a'); g.addColorStop(1, '#07080f'); ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = 'rgba(255,255,255,0.04)'; ctx.lineWidth = 2;
+  for (let x = -H; x < W; x += 40) { ctx.beginPath(); ctx.moveTo(x, H); ctx.lineTo(x + H, 0); ctx.stroke(); }
+  drawEmbers(sprites().blue);
+  const dots = '.'.repeat((G.t >> 4) % 4);
+  ctx.fillStyle = 'rgba(255,255,255,0.1)'; rr(20, 24, 146, 46, 10); ctx.fill(); txt('◀ НАЗАД', 93, 48, 24, '#ffffff', 'center', 4);
+  txt('С ДРУГОМ ПО СЕТИ', W / 2, 70, 60, '#ffd23f', 'center', 8);
+  let hint = '';
+  switch (NET.ui) {
+    case 'menu':
+      txt('Каждый играет на своём телефоне или компьютере — нужен только интернет.', W / 2, 138, 24, '#e6e9f2', 'center', 0, SANS);
+      txt('Один создаёт комнату и говорит код другу, второй входит по этому коду.', W / 2, 174, 24, '#e6e9f2', 'center', 0, SANS);
+      uiBtn(NBTN.create, 'СОЗДАТЬ КОМНАТУ', '77,163,255', 'получишь код из четырёх цифр', 40, !TOUCH.on && NET.foc === 0);
+      uiBtn(NBTN.join, 'ВОЙТИ ПО КОДУ', '255,90,77', 'друг уже создал комнату и сказал код', 40, !TOUCH.on && NET.foc === 1);
+      hint = '1 — создать комнату · 2 — войти по коду · Esc — назад';
+      break;
+    case 'host':
+      txt('КОД КОМНАТЫ', W / 2, 150, 32, '#cfd6e6', 'center', 5);
+      if (!NET.code) { txt('создаём комнату' + dots, W / 2, 262, 44, '#cfd6e6', 'center', 6); break; }
+      txt(NET.code.split('').join(' '), W / 2, 262, 150, '#ffffff', 'center', 12);
+      txt('Скажи код другу: пусть откроет игру и нажмёт «С ДРУГОМ ПО СЕТИ» → «ВОЙТИ ПО КОДУ»', W / 2, 382, 22, '#e6e9f2', 'center', 0, SANS);
+      if (canShare()) uiBtn(NBTN.share, G.t - NET.noteT < 150 ? NET.note : 'ОТПРАВИТЬ ССЫЛКУ', '127,212,255', '', 28);
+      txt('ждём соперника' + dots, W / 2, 574, 40, '#8dff7a', 'center', 6);
+      break;
+    case 'join':
+      txt('ВВЕДИ КОД КОМНАТЫ', W / 2, 134, 30, '#cfd6e6', 'center', 5);
+      for (let i = 0; i < 4; i++) {
+        const x = 456 + i * 96; ctx.fillStyle = 'rgba(0,0,0,0.45)'; rr(x, 160, 80, 86, 12); ctx.fill();
+        ctx.strokeStyle = i === NET.entry.length ? '#ffd23f' : 'rgba(255,255,255,0.25)'; ctx.lineWidth = 3; ctx.stroke();
+        if (NET.entry[i]) txt(NET.entry[i], x + 40, 205, 64, '#ffffff', 'center', 6);
+      }
+      for (let i = 0; i < PAD.length; i++) {
+        const k = PAD[i], full = NET.entry.length === 4;
+        if (k === 'ok') uiBtn(padRect(i), 'ВОЙТИ', full ? '141,255,122' : '120,124,140', '', 30, full && !TOUCH.on);
+        else if (k === 'del') uiBtn(padRect(i), 'СТЕРЕТЬ', '255,154,138', '', 26);
+        else uiBtn(padRect(i), k, '127,212,255', '', 46);
+      }
+      hint = 'цифры — набрать код · Backspace — стереть · Esc — назад';
+      break;
+    case 'conn':
+      txt(`КОМНАТА ${NET.code}`, W / 2, 250, 60, '#ffffff', 'center', 8);
+      txt('подключаемся' + dots, W / 2, 340, 42, '#8dff7a', 'center', 6);
+      txt('обычно это занимает пару секунд', W / 2, 392, 22, '#cfd6e6', 'center', 0, SANS);
+      break;
+  }
+  if (NET.err) { ctx.fillStyle = 'rgba(90,14,8,0.8)'; rr(120, 640, 1040, 54, 12); ctx.fill(); txt(NET.err, W / 2, 668, 22, '#ffc2b8', 'center', 0, SANS); }
+  else if (hint && !TOUCH.on) txt(hint, W / 2, 668, 20, '#9aa3bb', 'center', 0, SANS);
+}
+
+// ---------- выбор бойцов: каждый выбирает своего ----------
+function netToSelect() {
+  Object.assign(NET, { live: false, ask: false, again: false, oppAgain: false, myPick: -1, oppPick: -1 });
+  G.scene = 'select'; G.sel.phase = 0; if (hasTTS) speechSynthesis.cancel();
+}
+function stepSelectNet() {
+  stepEmbers();
+  const s = G.sel, backBtn = mouse.click && inRect(mouse.x, mouse.y, 14, 18, 172, 76), back = tap('back') || mouse.rclick || backBtn;
+  s.phase = 0;
+  if (NET.myPick < 0) {
+    const ci = cardAt(mouse.x, mouse.y);
+    if (ci >= 0 && mouse.moved && ci !== s.cur) { s.cur = ci; sfx('select'); }
+    if (tap('mLeft')) { s.cur = (s.cur + NCH - 1) % NCH; sfx('select'); }
+    if (tap('mRight')) { s.cur = (s.cur + 1) % NCH; sfx('select'); }
+    if (pressed.KeyT || (mouse.click && !TOUCH.on && inRect(mouse.x, mouse.y, 650, 682, 1130, 716))) { G.mouseOnly = !G.mouseOnly; sfx('select'); }
+    let choose = tap('ok') || (mouse.click && ci >= 0);
+    if (choose && TOUCH.on && mouse.click && ci >= 0 && ci !== s.cur) { s.cur = ci; sfx('select'); choose = false; }
+    if (choose) { if (mouse.click && ci >= 0) s.cur = ci; NET.myPick = s.cur; netSend({ t: 'pick', c: s.cur }); sfx('confirm'); say(CHARS[s.cur].ru); }
+    else if (back) { sfx('select'); netLeave(); return; }
+  } else if (back) { NET.myPick = -1; netSend({ t: 'unpick' }); sfx('select'); }
+  if (NET.role === 'host' && NET.myPick >= 0 && NET.oppPick >= 0) { netStartMatch(); return; }
+  const a = PV[NET.myPick >= 0 ? NET.myPick : s.cur]; a.t++; a.animPose();
+  if (NET.oppPick >= 0) { const b = PV2[NET.oppPick]; b.t++; b.animPose(); }
+}
+// задержка своих нажатий в кадрах: столько, чтобы чужие нажатия успевали дойти по сети
+function netDelay() { return NET.rtts.length ? clamp(Math.ceil((NET.rtt / 2 + 10) / STEP) + 1, 2, 10) : 4; }
+function netStartMatch() { // только хозяин: он выбирает арену и задержку и сообщает гостю
+  const m = { t: 'start', m: NET.mid + 1, p1: NET.myPick, p2: NET.oppPick, arena: Math.random() * ARENAS.length | 0, delay: netDelay() };
+  netSend(m); netBegin(m);
+}
+function netBegin(m) {
+  Object.assign(NET, {
+    mid: m.m, delay: clamp(m.delay | 0, 1, 15), frame: 0, pend: 0, stall: 0, ins: [new Map(), new Map()], hash: new Map(), ohash: new Map(),
+    epoch: 0, snap: null, lastSnap: -999, again: false, oppAgain: false, ask: false
+  });
+  for (let f = 0; f < NET.delay; f++) { NET.ins[0].set(f, 0); NET.ins[1].set(f, 0); } // первые кадры — без нажатий
+  NET.inF = NET.delay;
+  if (NET.role === 'guest') { NET.myPick = m.p2; NET.oppPick = m.p1; }
+  startMatch(m); NET.live = true;
+  say(`${CHARS[m.p1].ru} против ${CHARS[m.p2].ru}`);
+}
+
+// ---------- бой в такт ----------
+function netTick() {
+  // Esc / кнопка паузы — своё меню «выйти?»; бой при этом идёт дальше
+  if (G.scene === 'fight' && (tap('back') || TOUCH.tap.pause)) { NET.ask = !NET.ask; sfx('select'); }
+  else if (NET.ask) {
+    if (hitBtn(ASKBTN.yes) || pressed.KeyQ) { netLeave(); return; }
+    if (hitBtn(ASKBTN.no) || tap('ok')) NET.ask = false;
+  }
+  // свои нажатия: копим всё нажатое с прошлой записи и записываем на кадр «сейчас + задержка»
+  const me = NET.side ? P2 : P1, cur = NET.ask ? 0 : packIn(PlayerCtrl.get(me)), mine = NET.ins[NET.side], f0 = NET.inF, out = [];
+  NET.pend |= cur;
+  while (NET.inF <= NET.frame + NET.delay) { const b = out.length ? cur & IN_HELD : NET.pend; mine.set(NET.inF++, b); out.push(b); }
+  if (out.length) { NET.pend = 0; netSend({ t: 'i', m: NET.mid, f: f0, b: out }); }
+  // считаем кадры, для которых уже известны нажатия обоих; если отстали — догоняем, до 4 кадров за раз
+  const theirs = NET.ins[1 - NET.side]; let n = 0;
+  while (n < 4 && NET.live && NET.frame < NET.inF && theirs.has(NET.frame)) {
+    if (NET.snap && NET.snap.f === NET.frame) netLoad(NET.snap);
+    netSimFrame(); n++;
+  }
+  NET.stall = n ? 0 : NET.stall + 1;
+}
+function netSimFrame() {
+  const f = NET.frame;
+  P1.ctrl.cur = IN_OBJ[NET.ins[0].get(f) | 0]; P2.ctrl.cur = IN_OBJ[NET.ins[1].get(f) | 0];
+  if (G.scene === 'vs') stepVS(); else if (G.scene === 'fight') stepFight();
+  NET.frame = f + 1;
+  if (G.scene === 'result') { NET.live = false; return; } // матч кончился у обоих на одном и том же кадре
+  if (NET.frame % 30 === 0 && G.scene === 'fight' && !G.fatal) {
+    const h = simHash(); NET.hash.set(NET.frame, h);
+    netSend({ t: 'h', m: NET.mid, e: NET.epoch, f: NET.frame, h });
+    if (NET.role === 'host') netCheck(NET.frame);
+  }
+  if (NET.frame % 300 === 0) for (const mp of [NET.ins[0], NET.ins[1], NET.hash, NET.ohash]) for (const k of mp.keys()) if (k < NET.frame - 600) mp.delete(k);
+}
+// контрольная сумма всего, от чего зависит исход боя (числа берём побитово)
+const HB = new Float64Array(1), HU = new Uint32Array(HB.buffer);
+function hnum(h, v) { HB[0] = +v || 0; return Math.imul(Math.imul(h ^ HU[0], 16777619) ^ HU[1], 16777619); }
+function hstr(h, s) { for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619); return h; }
+const HASH_F = ['x', 'y', 'vx', 'vy', 'hp', 'energy', 'st', 't', 'facing', 'wins', 'combo', 'hitstun', 'bstun', 'stunT', 'slow', 'boost'];
+const HASH_G = ['round', 'time', 'subT', 'hitstop', 'superFreeze', 'slowAcc', 'timeScale'];
+function simHash() {
+  let h = -2128831035;
+  for (const f of [P1, P2]) { for (const k of HASH_F) h = hnum(h, f[k]); h = hstr(h, f.state); h = hnum(h, f.atk ? f.atk.t : -1); }
+  for (const k of HASH_G) h = hnum(h, G[k]);
+  h = hstr(h, G.scene + G.sub); h = hnum(h, ents.length);
+  for (const e of ents) { h = hnum(h, e.x); h = hnum(h, e.y); h = hnum(h, e.age); }
+  return h >>> 0;
+}
+function netCheck(f) { // хозяин: суммы не совпали — отправляем гостю своё состояние
+  const a = NET.hash.get(f), b = NET.ohash.get(f);
+  if (a === undefined || b === undefined || a === b) return;
+  if (!NET.live || G.scene !== 'fight' || G.fatal || NET.frame - NET.lastSnap < 60) return;
+  NET.epoch++; NET.lastSnap = NET.frame; NET.resyncs++;
+  console.warn(`Дворовый бой: бой разошёлся на кадре ${f}, отправляю сопернику состояние кадра ${NET.frame}`);
+  netSend({ t: 'snap', m: NET.mid, e: NET.epoch, f: NET.frame, s: snapState() });
+}
+// снимок боя: бойцы, снаряды и суперы, счёт и таймеры (картинки и всё, что только для красоты, не нужно)
+const SIM_G = ['scene', 'vt', 'round', 'time', 'sub', 'subT', 'final', 'fatal', 'ft', 'winner', 'loser', 'timeScale', 'slowAcc', 'hitstop', 'superFreeze', 'superBy'];
+const SNAP_SKIP = new Set(['ch', 'ctrl', 'smc', 'eyes', 'mouth', 'headX', 'headY']);
+const ENT_CLS = { Proj, RainCloud, BigSmoke, Gavel, BSOD, BellyFlop };
+let ATK_KEY = null;
+function ser(v) {
+  if (v === null || typeof v !== 'object') return typeof v === 'function' ? undefined : typeof v === 'number' && !isFinite(v) ? null : v;
+  if (v === P1) return { $r: 1 }; if (v === P2) return { $r: 2 };
+  if (!ATK_KEY) ATK_KEY = new Map(Object.keys(ATK).map(k => [ATK[k], k]));
+  if (ATK_KEY.has(v)) return { $a: ATK_KEY.get(v) };
+  if (Array.isArray(v)) return v.map(ser);
+  const cls = v.constructor === Object ? '' : v.constructor && ENT_CLS[v.constructor.name] ? v.constructor.name : null;
+  if (cls === null) return undefined; // холсты и прочее — не нужны
+  return serObj(v, cls ? { $k: cls } : {});
+}
+function serObj(v, o) { for (const k in v) if (!SNAP_SKIP.has(k)) { const s = ser(v[k]); if (s !== undefined) o[k] = s; } return o; }
+function deser(v) {
+  if (v === null || typeof v !== 'object') return v;
+  if (Array.isArray(v)) return v.map(deser);
+  if (v.$r) return v.$r === 1 ? P1 : P2;
+  if (v.$a) return ATK[v.$a];
+  const o = v.$k && ENT_CLS[v.$k] ? Object.create(ENT_CLS[v.$k].prototype) : {};
+  for (const k in v) if (k !== '$k') o[k] = deser(v[k]);
+  return o;
+}
+function snapState() { const g = {}; for (const k of SIM_G) g[k] = ser(G[k]); return { G: g, P: [serObj(P1, {}), serObj(P2, {})], E: ents.map(ser) }; }
+function netLoad(m) { // гость: берём состояние хозяина и заново, без звука, досчитываем кадры, которые уже успели пройти
+  const to = NET.frame;
+  NET.snap = null;
+  for (const k in m.s.G) G[k] = deser(m.s.G[k]);
+  m.s.P.forEach((o, i) => { const f = i ? P2 : P1; for (const k in o) f[k] = deser(o[k]); });
+  ents = m.s.E.map(deser);
+  NET.frame = m.f; NET.epoch = m.e; NET.resyncs++;
+  console.warn(`Дворовый бой: бой разошёлся с соперником, взял его состояние кадра ${m.f}`);
+  SIMQ = true;
+  try { while (NET.live && NET.frame < to) netSimFrame(); } finally { SIMQ = false; }
+}
+function renderNetFight() {
+  if (NET.live && NET.stall > 20 && !NET.ask) {
+    ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.fillRect(0, 296, W, 96);
+    txt('ЖДЁМ СОПЕРНИКА' + '.'.repeat((G.t >> 4) % 4), W / 2, 332, 46, '#ffd23f', 'center', 7);
+    txt('связь подтормаживает', W / 2, 372, 20, '#cfd6e6', 'center', 0, SANS);
+  }
+  if (NET.ask) {
+    ctx.fillStyle = 'rgba(0,0,0,0.75)'; ctx.fillRect(0, 0, W, H);
+    txt('ВЫЙТИ ИЗ МАТЧА?', W / 2, 250, 72, '#ffffff', 'center', 10);
+    txt('Бой по сети не ставится на паузу — соперник в это время продолжает играть.', W / 2, 330, 24, '#cfd6e6', 'center', 0, SANS);
+    uiBtn(ASKBTN.yes, 'ВЫЙТИ', '255,90,77', '', 36);
+    uiBtn(ASKBTN.no, 'ИГРАТЬ ДАЛЬШЕ', '141,255,122', '', 36);
+    if (!TOUCH.on) txt('Q — выйти · Esc / Enter — вернуться в бой', W / 2, 520, 22, '#9aa3bb', 'center', 0, SANS);
+  }
+}
+function stepResultNet() {
+  G.rt++; updParticles(); P1.t++; P2.t++;
+  if (G.rt <= 30) return;
+  if (!NET.again && (tap('ok') || hitBtn(RESBTN[0]))) { NET.again = true; netSend({ t: 'again' }); sfx('confirm'); }
+  else if (tap('back') || mouse.rclick || hitBtn(RESBTN[1])) { netSend({ t: 'menu' }); netToSelect(); sfx('select'); return; }
+  else if (pressed.KeyQ || hitBtn(RESBTN[2])) { netLeave(); return; }
+  if (NET.role === 'host' && NET.again && NET.oppAgain) netStartMatch();
 }
 
 // ================== ЦИКЛ ==================
